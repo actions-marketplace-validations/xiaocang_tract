@@ -92,6 +92,10 @@ type evalCtx struct {
 	preds    map[string]predicateResult // per-scope memo; nil disables memoization
 	groups   map[string]*eventGroup     // per-scope event sets, so a repeated reference stays cheap
 	trace    *exprTrace
+	// causes records why a value could not be read, so the verdict can name the
+	// cause instead of only saying "missing or ambiguous data". It never changes
+	// what is returned.
+	causes *causeSink
 }
 
 type predicateResult struct {
@@ -258,7 +262,10 @@ func (n predicateNode) eval(c *evalCtx) (any, resolve) {
 		return predicateValue(r)
 	}
 	var trace exprTrace
-	scope := evalCtx{sub: c.sub, idx: c.idx, degraded: c.degraded, preds: c.preds}
+	// The predicate's own evaluation records why a value could not be read, so it
+	// must reach the same sink: a field(..) inside a predicate has the same cause
+	// as the identical inline expression.
+	scope := evalCtx{sub: c.sub, idx: c.idx, degraded: c.degraded, preds: c.preds, causes: c.causes}
 	if c.trace != nil {
 		scope.trace = &trace
 	}
@@ -336,8 +343,8 @@ type cmpNode struct {
 }
 
 func (n cmpNode) eval(c *evalCtx) (any, resolve) {
-	lv, lSt := n.l.eval(c)
-	rv, rSt := n.r.eval(c)
+	lv, lSt := evalNode(n.l, c)
+	rv, rSt := evalNode(n.r, c)
 	if lSt != resolveFound {
 		return nil, lSt
 	}
@@ -359,11 +366,11 @@ type addNode struct {
 }
 
 func (n addNode) eval(c *evalCtx) (any, resolve) {
-	lv, lSt := n.l.eval(c)
+	lv, lSt := evalNode(n.l, c)
 	if lSt != resolveFound {
 		return nil, lSt
 	}
-	rv, rSt := n.r.eval(c)
+	rv, rSt := evalNode(n.r, c)
 	if rSt != resolveFound {
 		return nil, rSt
 	}
@@ -418,7 +425,7 @@ func (n fieldNode) eval(c *evalCtx) (any, resolve) {
 	if len(events) == 0 {
 		return nil, resolveMissing
 	}
-	return agreedField(events, n.path, c.trace)
+	return agreedField(events, n.path, c.trace, c, n.event)
 }
 
 type anyNode struct {
@@ -440,6 +447,8 @@ func (n anyNode) eval(c *evalCtx) (any, resolve) {
 		child.it = e
 		ok, st := evalBool(n.pred, &child)
 		if st == resolveFound && ok {
+			// A matching occurrence decides the whole any(...); evalNode drops the
+			// causes of everything recorded beneath this node.
 			return true, resolveFound
 		}
 		c.trace.rollback(mark)
@@ -542,7 +551,7 @@ func (n extremaNode) eval(c *evalCtx) (any, resolve) {
 type absNode struct{ value node }
 
 func (n absNode) eval(c *evalCtx) (any, resolve) {
-	value, status := n.value.eval(c)
+	value, status := evalNode(n.value, c)
 	if status != resolveFound {
 		return nil, status
 	}
@@ -558,11 +567,11 @@ type containsNode struct {
 }
 
 func (n containsNode) eval(c *evalCtx) (any, resolve) {
-	tv, tSt := n.text.eval(c)
+	tv, tSt := evalNode(n.text, c)
 	if tSt != resolveFound {
 		return nil, tSt
 	}
-	fv, fSt := n.fragment.eval(c)
+	fv, fSt := evalNode(n.fragment, c)
 	if fSt != resolveFound {
 		return nil, fSt
 	}
@@ -574,8 +583,23 @@ func (n containsNode) eval(c *evalCtx) (any, resolve) {
 	return strings.Contains(ts, fs), resolveFound
 }
 
-func evalBool(n node, c *evalCtx) (bool, resolve) {
+// evalNode is the one place a node's eval is called. A node that reaches a
+// definite result drops every cause recorded beneath it: what a decided
+// subexpression could not read did not change its result, so reporting it would
+// blame evidence that was not the blocker. Doing this here, instead of at each
+// composition site, is what keeps `&&`, `||`, any(...) and predicates from each
+// having to remember the rule -- and from disagreeing about it.
+func evalNode(n node, c *evalCtx) (any, resolve) {
+	mark := c.causeMark()
 	v, st := n.eval(c)
+	if st == resolveFound {
+		c.causeRollback(mark)
+	}
+	return v, st
+}
+
+func evalBool(n node, c *evalCtx) (bool, resolve) {
+	v, st := evalNode(n, c)
 	if st != resolveFound {
 		return false, st
 	}
@@ -1491,7 +1515,7 @@ func (n pathNode) eval(c *evalCtx) (any, resolve) {
 			// The whole path is an event name; its presence is the value.
 			return true, resolveFound
 		}
-		return agreedField(events, n.segs[cut:], c.trace)
+		return agreedField(events, n.segs[cut:], c.trace, c, name)
 	}
 	return nil, resolveMissing
 }
@@ -1500,13 +1524,25 @@ func (n pathNode) eval(c *evalCtx) (any, resolve) {
 // same event name occurs more than once with different values, the field has no
 // single meaning for the run and the answer is ambiguous rather than "whatever
 // the last event said".
-func agreedField(events []*Event, path []string, trace *exprTrace) (any, resolve) {
+func agreedField(events []*Event, path []string, trace *exprTrace, c *evalCtx, name string) (any, resolve) {
 	var first any
 	haveFirst := false
 	for i, e := range events {
 		trace.add(e)
 		v, st := walk(e.Data, path)
 		if st != resolveFound {
+			// The key is not there for every occurrence. With one occurrence that
+			// is plainly a missing field; with several, the field's value cannot
+			// be agreed on, and saying which occurrence lacks it is the useful
+			// part.
+			c.reportCauseFor(cause{
+				code:  CodeFieldMissing,
+				event: name,
+				path:  append([]string{}, path...),
+				observed: &Observed{
+					Missing: true,
+				},
+			}, events)
 			if len(events) == 1 {
 				return nil, st
 			}
@@ -1517,6 +1553,14 @@ func agreedField(events []*Event, path []string, trace *exprTrace) (any, resolve
 			continue
 		}
 		if !deepEqual(first, v) {
+			c.reportCauseFor(cause{
+				code:  CodeValueDisagrees,
+				event: name,
+				path:  append([]string{}, path...),
+				observed: &Observed{
+					Values: []any{first, v},
+				},
+			}, events)
 			return nil, resolveAmbiguous
 		}
 	}
