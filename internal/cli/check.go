@@ -26,6 +26,7 @@ type checkOptions struct {
 	svgPath      string
 	dialectDir   string
 	dryRun       bool
+	explain      bool
 	// formatsJSON selects the machine-readable document instead of the human
 	// report. Both carry the same verdicts and return the same exit code.
 	formatsJSON bool
@@ -35,6 +36,9 @@ type checkOptions struct {
 	// srcHygiene gates the evidence file before any verdict is computed. It is
 	// a configuration error when it fails, never a rewritten PASS or FAIL.
 	srcHygiene srcHygieneMode
+	// showValues puts the values a check actually observed into its diagnostics.
+	// Off by default: they are business data and this output often lands in a log.
+	showValues bool
 }
 
 // parseCheckArgs accepts flags before, between or after the positional
@@ -51,12 +55,18 @@ func parseCheckArgs(args []string) (*checkOptions, error) {
 			continue
 		}
 		name, value, hasValue := strings.Cut(arg, "=")
-		if name == "--dry-run" {
+		if name == "--dry-run" || name == "--show-values" || name == "--explain" {
 			if hasValue || seen[name] {
 				return nil, fmt.Errorf("flag %q takes no value and may only be given once\n%s", name, usage)
 			}
 			seen[name] = true
-			out.dryRun = true
+			if name == "--dry-run" {
+				out.dryRun = true
+			} else if name == "--show-values" {
+				out.showValues = true
+			} else {
+				out.explain = true
+			}
 			continue
 		}
 		switch name {
@@ -104,8 +114,8 @@ func parseCheckArgs(args []string) (*checkOptions, error) {
 			}
 		}
 	}
-	if out.dryRun && (len(positional) != 1 || seen["--svg"] || seen["--format"] || seen["--src-hygiene"]) {
-		return nil, fmt.Errorf("--dry-run requires one contract and no evidence, --svg, --format, or --src-hygiene\n%s", usage)
+	if out.dryRun && (len(positional) != 1 || seen["--svg"] || seen["--src-hygiene"] || seen["--show-values"] || out.formatsTree) {
+		return nil, fmt.Errorf("--dry-run requires one contract and no evidence, --svg, --format tree, --src-hygiene or --show-values\n%s", usage)
 	}
 	if !out.dryRun && len(positional) < 2 {
 		return nil, fmt.Errorf("check needs a contract and at least one evidence file\n%s", usage)
