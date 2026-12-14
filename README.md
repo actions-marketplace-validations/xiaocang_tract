@@ -99,6 +99,12 @@ $ echo $?
 The samples are static demonstration data. The Go tests also execute the CLI
 and check recorded verdicts and exit codes.
 
+## Diagnose and measure behavior
+
+Use `tract check --explain` to inspect dependencies, and `tract coverage` to
+measure behavior coverage. See the [specification](docs/spec.md#behavior-coverage)
+for details and batch checks.
+
 ## Check a real rule
 
 This contract checks tract's own behavior: when a run reports `PASS`, it must
