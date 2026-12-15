@@ -30,16 +30,24 @@ if [ "$status" != 200 ]; then use_build "release unavailable (HTTP $status)"; fi
 curl -fsSL -o "$work/checksums.txt" "$base/checksums.txt"
 expected=$(awk -v filename="$archive" '$2 == filename {print $1; count++} END {if (count != 1) exit 1}' "$work/checksums.txt")
 if command -v sha256sum >/dev/null 2>&1; then
-  actual=$(sha256sum "$work/$archive" | awk '{print $1}')
+  actual=$(sha256sum < "$work/$archive" | awk '{print $1}')
 else
-  actual=$(shasum -a 256 "$work/$archive" | awk '{print $1}')
+  actual=$(shasum -a 256 < "$work/$archive" | awk '{print $1}')
 fi
 if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [ "$actual" != "$expected" ]; then
   echo "::error::Tract release checksum mismatch" >&2
   exit 1
 fi
 if [ "$os" = windows ]; then
-  unzip -p "$work/$archive" "$binary" > "$work/$binary"
+  if [ -n "${SYSTEMROOT:-${SystemRoot:-}}" ] && [ -f "${SYSTEMROOT:-${SystemRoot:-}}/System32/tar.exe" ]; then
+    if ! "${SYSTEMROOT:-${SystemRoot:-}}/System32/tar.exe" -xOf "$work/$archive" "$binary" > "$work/$binary"; then
+      echo "::error::Tract release extraction failed" >&2
+      exit 1
+    fi
+  elif ! unzip -p "$work/$archive" "$binary" > "$work/$binary"; then
+    echo "::error::Tract release extraction failed" >&2
+    exit 1
+  fi
 else
   tar -xOzf "$work/$archive" "$binary" > "$work/$binary"
 fi
